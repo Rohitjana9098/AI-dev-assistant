@@ -159,8 +159,11 @@ class CollaborationRoom:
 class CollaborationManager:
     def __init__(self) -> None:
         self.rooms: dict[str, CollaborationRoom] = {}
+        # Lock order is always _rooms_lock, then CollaborationRoom.lock.
+        self._rooms_lock = asyncio.Lock()
 
     def reset(self) -> None:
+        """Clear rooms for tests while the manager is quiescent."""
         COLLABORATION_ACTIVE_CONNECTIONS.dec(
             sum(len(room.sockets) for room in self.rooms.values())
         )
@@ -168,11 +171,6 @@ class CollaborationManager:
             sum(bool(room.sockets) for room in self.rooms.values())
         )
         self.rooms.clear()
-
-    def _get_room(self, session_id: str) -> CollaborationRoom:
-        if session_id not in self.rooms:
-            self.rooms[session_id] = CollaborationRoom()
-        return self.rooms[session_id]
 
     def _users_payload(self, room: CollaborationRoom) -> list[dict[str, Any]]:
         return list(room.users.values())
@@ -222,6 +220,7 @@ class CollaborationManager:
             await self.broadcast(
                 session_id,
                 {"type": "presence_update", "users": users},
+                expected_room=room,
             )
 
     async def connect(
@@ -232,24 +231,29 @@ class CollaborationManager:
     ) -> str:
         await websocket.accept()
 
-        room = self._get_room(session_id)
         client_id = uuid.uuid4().hex[:10]
         safe_name = (user_name or "Anonymous").strip()[:40] or "Anonymous"
 
-        async with room.lock:
-            color = COLORS[len(room.users) % len(COLORS)]
-            if not room.sockets:
-                COLLABORATION_ACTIVE_ROOMS.inc()
-            room.sockets[client_id] = websocket
-            COLLABORATION_ACTIVE_CONNECTIONS.inc()
-            room.users[client_id] = {
-                "id": client_id,
-                "name": safe_name,
-                "color": color,
-                "cursor": None,
-                "joinedAt": datetime.now(timezone.utc).isoformat(),
-            }
-            state = self._state_payload(session_id, room, client_id)
+        async with self._rooms_lock:
+            room = self.rooms.get(session_id)
+            if room is None:
+                room = CollaborationRoom()
+                self.rooms[session_id] = room
+
+            async with room.lock:
+                color = COLORS[len(room.users) % len(COLORS)]
+                if not room.sockets:
+                    COLLABORATION_ACTIVE_ROOMS.inc()
+                room.sockets[client_id] = websocket
+                COLLABORATION_ACTIVE_CONNECTIONS.inc()
+                room.users[client_id] = {
+                    "id": client_id,
+                    "name": safe_name,
+                    "color": color,
+                    "cursor": None,
+                    "joinedAt": datetime.now(timezone.utc).isoformat(),
+                }
+                state = self._state_payload(session_id, room, client_id)
 
         try:
             await websocket.send_json(state)
@@ -261,20 +265,35 @@ class CollaborationManager:
         return client_id
 
     async def disconnect(self, session_id: str, client_id: str) -> None:
-        room = self.rooms.get(session_id)
-        if room is None:
-            return
+        await self._disconnect_room(session_id, client_id)
 
-        async with room.lock:
-            if room.sockets.pop(client_id, None) is not None:
-                COLLABORATION_ACTIVE_CONNECTIONS.dec()
-                if not room.sockets:
-                    COLLABORATION_ACTIVE_ROOMS.dec()
-            room.users.pop(client_id, None)
-            should_delete = not room.sockets
+    async def _disconnect_room(
+        self,
+        session_id: str,
+        client_id: str,
+        expected_room: CollaborationRoom | None = None,
+    ) -> None:
+        """Drop a client, optionally requiring the same room instance."""
+        async with self._rooms_lock:
+            room = self.rooms.get(session_id)
+            if room is None or (
+                expected_room is not None and room is not expected_room
+            ):
+                return
 
-        if should_delete:
-            self.rooms.pop(session_id, None)
+            async with room.lock:
+                removed_socket = room.sockets.pop(client_id, None) is not None
+                removed_user = room.users.pop(client_id, None) is not None
+                if removed_socket:
+                    COLLABORATION_ACTIVE_CONNECTIONS.dec()
+                    if not room.sockets:
+                        COLLABORATION_ACTIVE_ROOMS.dec()
+
+                should_delete = not room.sockets
+                if should_delete and self.rooms.get(session_id) is room:
+                    self.rooms.pop(session_id)
+
+        if should_delete or not (removed_socket or removed_user):
             return
 
         await self._broadcast_presence(session_id, room)
@@ -283,15 +302,22 @@ class CollaborationManager:
         self,
         session_id: str,
         message: dict[str, Any],
+        expected_room: CollaborationRoom,
         exclude: str | None = None,
     ) -> None:
-        room = self.rooms.get(session_id)
-        if room is None:
-            return
+        async with self._rooms_lock:
+            room = self.rooms.get(session_id)
+            if room is not expected_room:
+                return
+
+            async with room.lock:
+                if self.rooms.get(session_id) is not expected_room:
+                    return
+                sockets = list(room.sockets.items())
 
         stale_clients: list[str] = []
 
-        for client_id, socket in list(room.sockets.items()):
+        for client_id, socket in sockets:
             if exclude is not None and client_id == exclude:
                 continue
 
@@ -312,7 +338,7 @@ class CollaborationManager:
                 stale_clients.append(client_id)
 
         for client_id in stale_clients:
-            await self.disconnect(session_id, client_id)
+            await self._disconnect_room(session_id, client_id, expected_room=room)
 
     def _event_handlers(self) -> dict[str, EventHandler]:
         """Map each client message type to its handler.
@@ -366,6 +392,7 @@ class CollaborationManager:
     async def _apply_event(
         self,
         session_id: str,
+        client_id: str,
         apply: Callable[[CollaborationRoom], _Delivery | None],
     ) -> None:
         """Run ``apply`` on the room under its lock, then deliver the result.
@@ -373,10 +400,18 @@ class CollaborationManager:
         ``apply`` changes the room state and returns what to send, or None to
         send nothing. The delivery happens after the lock is released.
         """
-        room = self._get_room(session_id)
+        async with self._rooms_lock:
+            room = self.rooms.get(session_id)
+            if room is None:
+                return
 
-        async with room.lock:
-            delivery = apply(room)
+            async with room.lock:
+                if (
+                    self.rooms.get(session_id) is not room
+                    or client_id not in room.sockets
+                ):
+                    return
+                delivery = apply(room)
 
         if delivery is None:
             return
@@ -385,7 +420,12 @@ class CollaborationManager:
             await self._send_to(room, delivery.only_to, delivery.payload)
             return
 
-        await self.broadcast(session_id, delivery.payload, exclude=delivery.exclude)
+        await self.broadcast(
+            session_id,
+            delivery.payload,
+            expected_room=room,
+            exclude=delivery.exclude,
+        )
 
     async def _handle_ping(
         self,
@@ -393,9 +433,11 @@ class CollaborationManager:
         client_id: str,
         data: dict[str, Any],
     ) -> None:
-        room = self.rooms.get(session_id)
-        if room is not None:
-            await self._send_to(room, client_id, {"type": "pong"})
+        await self._apply_event(
+            session_id,
+            client_id,
+            lambda room: _Delivery({"type": "pong"}, only_to=client_id),
+        )
 
     async def _handle_code_update(
         self,
@@ -424,7 +466,7 @@ class CollaborationManager:
                 }
             )
 
-        await self._apply_event(session_id, apply)
+        await self._apply_event(session_id, client_id, apply)
 
     async def _handle_cursor_update(
         self,
@@ -442,7 +484,7 @@ class CollaborationManager:
                 exclude=client_id,
             )
 
-        await self._apply_event(session_id, apply)
+        await self._apply_event(session_id, client_id, apply)
 
     async def _handle_comment_added(
         self,
@@ -470,7 +512,7 @@ class CollaborationManager:
                 }
             )
 
-        await self._apply_event(session_id, apply)
+        await self._apply_event(session_id, client_id, apply)
 
 
 manager = CollaborationManager()

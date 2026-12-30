@@ -2,9 +2,11 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
 
 import pytest
 from app import main as app_main
+from app.routers import collaboration as collaboration_router
 from app.routers.collaboration import (
     INTERNAL_ERROR_DETAIL,
     INVALID_JSON_DETAIL,
@@ -196,7 +198,11 @@ def test_broadcast_drops_dead_socket_whatever_the_error(error, caplog):
             socket.sent.clear()
 
         dead.error = error
-        await mgr.broadcast("room-x", {"type": "code_update", "code": "hi"})
+        await mgr.broadcast(
+            "room-x",
+            {"type": "code_update", "code": "hi"},
+            expected_room=mgr.rooms["room-x"],
+        )
         return mgr, ids, alive_a, alive_b
 
     with caplog.at_level(logging.WARNING, logger="app.routers.collaboration"):
@@ -223,7 +229,11 @@ def test_broadcast_to_only_dead_sockets_removes_the_room():
         only = FakeSocket()
         await mgr.connect("lonely", only, "Solo")
         only.error = OSError("gone")
-        await mgr.broadcast("lonely", {"type": "code_update"})
+        await mgr.broadcast(
+            "lonely",
+            {"type": "code_update"},
+            expected_room=mgr.rooms["lonely"],
+        )
         return mgr
 
     mgr = asyncio.run(scenario())
@@ -324,6 +334,289 @@ async def test_presence_failures_only_count_failed_presence_deliveries():
     assert _presence_metric("active_connections") == connections + 1
 
     survivor.error = OSError()
-    await manager.broadcast("room", {"type": "code_update"})
+    await manager.broadcast(
+        "room",
+        {"type": "code_update"},
+        expected_room=manager.rooms["room"],
+    )
     assert _presence_metric("presence_send_failures_total") == failures + 1
     assert _presence_metric("active_connections") == connections
+
+
+@pytest.mark.asyncio
+async def test_last_disconnect_and_reconnect_keep_the_new_room_mapped():
+    connections = _presence_metric("active_connections")
+    rooms = _presence_metric("active_rooms")
+    mgr = CollaborationManager()
+    old_id = await mgr.connect("race", FakeSocket(), "Old")
+
+    class ObservedLock:
+        def __init__(self):
+            self.lock = asyncio.Lock()
+            self.attempts = [asyncio.Event(), asyncio.Event()]
+            self.count = 0
+
+        async def __aenter__(self):
+            attempt = self.count
+            self.count += 1
+            if attempt < len(self.attempts):
+                self.attempts[attempt].set()
+            await self.lock.acquire()
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            self.lock.release()
+
+    observed_lock = ObservedLock()
+    mgr._rooms_lock = observed_lock
+
+    # Hold the mapping lock so both operations queue in a known order. The
+    # disconnect removes the old room before connect creates the new one.
+    await observed_lock.lock.acquire()
+    disconnect_task = asyncio.create_task(mgr.disconnect("race", old_id))
+    await observed_lock.attempts[0].wait()
+    reconnect_socket = FakeSocket()
+    reconnect_task = asyncio.create_task(mgr.connect("race", reconnect_socket, "New"))
+    await observed_lock.attempts[1].wait()
+    observed_lock.lock.release()
+
+    await disconnect_task
+    new_id = await reconnect_task
+
+    assert "race" in mgr.rooms
+    room = mgr.rooms["race"]
+    assert set(room.sockets) == {new_id}
+    assert set(room.users) == {new_id}
+    assert _presence_metric("active_connections") == connections + 1
+    assert _presence_metric("active_rooms") == rooms + 1
+
+    await mgr.disconnect("race", new_id)
+    assert "race" not in mgr.rooms
+    assert _presence_metric("active_connections") == connections
+    assert _presence_metric("active_rooms") == rooms
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_disconnects_and_repeated_cleanup_are_idempotent():
+    mgr = CollaborationManager()
+    first = await mgr.connect("shared", FakeSocket(), "First")
+    second = await mgr.connect("shared", FakeSocket(), "Second")
+    barrier = asyncio.Barrier(3)
+
+    async def leave(client_id):
+        await barrier.wait()
+        await mgr.disconnect("shared", client_id)
+
+    first_leave = asyncio.create_task(leave(first))
+    second_leave = asyncio.create_task(leave(second))
+    await barrier.wait()
+    await asyncio.gather(first_leave, second_leave)
+
+    await mgr.disconnect("shared", first)
+    await mgr.disconnect("shared", second)
+    assert "shared" not in mgr.rooms
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message_type", "payload"),
+    [
+        ("code_update", {"type": "code_update", "code": "stale", "version": 0}),
+        ("comment_added", {"type": "comment_added", "text": "stale"}),
+    ],
+)
+async def test_disconnected_client_cannot_apply_a_dispatched_event(
+    monkeypatch, message_type, payload
+):
+    mgr = CollaborationManager()
+    alice = await mgr.connect("shared", FakeSocket(), "Alice")
+    bob = await mgr.connect("shared", FakeSocket(), "Bob")
+    entered_handler = asyncio.Event()
+    resume_handler = asyncio.Event()
+    handler_name = {
+        "code_update": "_handle_code_update",
+        "comment_added": "_handle_comment_added",
+    }[message_type]
+    original_handler = getattr(mgr, handler_name)
+
+    async def delayed_handler(session_id, client_id, data):
+        entered_handler.set()
+        await resume_handler.wait()
+        await original_handler(session_id, client_id, data)
+
+    monkeypatch.setattr(mgr, handler_name, delayed_handler)
+    operation = asyncio.create_task(mgr.handle_message("shared", bob, payload))
+    await entered_handler.wait()
+    await mgr.disconnect("shared", bob)
+    resume_handler.set()
+    await operation
+
+    room = mgr.rooms["shared"]
+    assert set(room.sockets) == {alice}
+    assert room.code == ""
+    assert room.version == 0
+    assert room.comments == []
+
+
+@pytest.mark.asyncio
+async def test_stale_operation_after_room_deletion_does_not_recreate_room(monkeypatch):
+    mgr = CollaborationManager()
+    client_id = await mgr.connect("deleted", FakeSocket(), "Alice")
+    entered_handler = asyncio.Event()
+    resume_handler = asyncio.Event()
+    original_handler = mgr._handle_code_update
+
+    async def delayed_handler(session_id, stale_client_id, data):
+        entered_handler.set()
+        await resume_handler.wait()
+        await original_handler(session_id, stale_client_id, data)
+
+    monkeypatch.setattr(mgr, "_handle_code_update", delayed_handler)
+    operation = asyncio.create_task(
+        mgr.handle_message(
+            "deleted",
+            client_id,
+            {"type": "code_update", "code": "stale", "version": 0},
+        )
+    )
+    await entered_handler.wait()
+    await mgr.disconnect("deleted", client_id)
+    resume_handler.set()
+    await operation
+
+    assert "deleted" not in mgr.rooms
+
+
+@pytest.mark.asyncio
+async def test_delayed_event_is_not_broadcast_to_replacement_room(monkeypatch):
+    mgr = CollaborationManager()
+    client_id = await mgr.connect("reused", FakeSocket(), "Old")
+    old_room = mgr.rooms["reused"]
+    delivery_ready = asyncio.Event()
+    resume_delivery = asyncio.Event()
+    original_broadcast = mgr.broadcast
+
+    async def delayed_broadcast(session_id, message, expected_room, exclude=None):
+        if message.get("type") == "code_update":
+            delivery_ready.set()
+            await resume_delivery.wait()
+        await original_broadcast(session_id, message, expected_room, exclude)
+
+    monkeypatch.setattr(mgr, "broadcast", delayed_broadcast)
+    event = asyncio.create_task(
+        mgr.handle_message(
+            "reused",
+            client_id,
+            {"type": "code_update", "code": "old room", "version": 0},
+        )
+    )
+    await delivery_ready.wait()
+
+    await mgr.disconnect("reused", client_id)
+    replacement_socket = FakeSocket()
+    replacement_id = await mgr.connect("reused", replacement_socket, "New")
+    replacement_room = mgr.rooms["reused"]
+    replacement_socket.sent.clear()
+
+    resume_delivery.set()
+    await event
+
+    assert replacement_room is not old_room
+    assert set(replacement_room.sockets) == {replacement_id}
+    assert replacement_socket.sent == []
+
+
+@pytest.mark.asyncio
+async def test_delayed_presence_is_not_broadcast_to_replacement_room(monkeypatch):
+    mgr = CollaborationManager()
+    first_id = await mgr.connect("presence-reused", FakeSocket(), "First")
+    old_room = mgr.rooms["presence-reused"]
+    delivery_ready = asyncio.Event()
+    resume_delivery = asyncio.Event()
+    original_broadcast = mgr.broadcast
+    delayed_once = False
+
+    async def delayed_broadcast(session_id, message, expected_room, exclude=None):
+        nonlocal delayed_once
+        users = message.get("users", [])
+        if (
+            not delayed_once
+            and message.get("type") == "presence_update"
+            and any(user["name"] == "Second" for user in users)
+        ):
+            delayed_once = True
+            delivery_ready.set()
+            await resume_delivery.wait()
+        await original_broadcast(session_id, message, expected_room, exclude)
+
+    monkeypatch.setattr(mgr, "broadcast", delayed_broadcast)
+    pending_join = asyncio.create_task(
+        mgr.connect("presence-reused", FakeSocket(), "Second")
+    )
+    await delivery_ready.wait()
+    second_id = next(
+        user_id for user_id, user in old_room.users.items() if user["name"] == "Second"
+    )
+
+    await mgr.disconnect("presence-reused", second_id)
+    await mgr.disconnect("presence-reused", first_id)
+    replacement_socket = FakeSocket()
+    replacement_id = await mgr.connect(
+        "presence-reused", replacement_socket, "Replacement"
+    )
+    replacement_room = mgr.rooms["presence-reused"]
+    replacement_socket.sent.clear()
+
+    resume_delivery.set()
+    await pending_join
+
+    assert replacement_room is not old_room
+    assert set(replacement_room.sockets) == {replacement_id}
+    assert replacement_socket.sent == []
+
+
+@pytest.mark.asyncio
+async def test_failed_send_from_old_room_cannot_disconnect_replacement_client(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        collaboration_router.uuid,
+        "uuid4",
+        lambda: SimpleNamespace(hex="same-client-id"),
+    )
+    mgr = CollaborationManager()
+    old_socket = FakeSocket()
+    client_id = await mgr.connect("failed-send-reuse", old_socket, "Old")
+    old_room = mgr.rooms["failed-send-reuse"]
+    send_started = asyncio.Event()
+    fail_send = asyncio.Event()
+
+    async def delayed_failure(message):
+        send_started.set()
+        await fail_send.wait()
+        raise OSError("old socket closed")
+
+    old_socket.send_json = delayed_failure
+    old_broadcast = asyncio.create_task(
+        mgr.broadcast(
+            "failed-send-reuse",
+            {"type": "code_update", "code": "old"},
+            expected_room=old_room,
+        )
+    )
+    await send_started.wait()
+
+    await mgr.disconnect("failed-send-reuse", client_id)
+    replacement_socket = FakeSocket()
+    replacement_id = await mgr.connect(
+        "failed-send-reuse", replacement_socket, "Replacement"
+    )
+    replacement_room = mgr.rooms["failed-send-reuse"]
+
+    fail_send.set()
+    await old_broadcast
+
+    assert replacement_room is not old_room
+    assert replacement_id == client_id
+    assert replacement_room.sockets[replacement_id] is replacement_socket
+    assert replacement_room.users[replacement_id]["name"] == "Replacement"
